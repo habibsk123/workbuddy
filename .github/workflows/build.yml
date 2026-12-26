@@ -67,8 +67,8 @@ jobs:
                   applicationId 'com.workbuddy.billing'
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName '2.1'
+                  versionCode 4
+                  versionName '2.2'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -116,9 +116,9 @@ jobs:
           cat > WorkBuddy/app/src/main/res/xml/accessibility_config.xml <<'WB_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged|typeViewScrolled|typeViewClicked|typeViewTextChanged"
+              android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged|typeViewScrolled|typeViewClicked|typeViewLongClicked|typeViewTextChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagIncludeNotImportantViews"
+              android:accessibilityFlags="flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
               android:canRetrieveWindowContent="true"
               android:description="@string/service_description"
               android:notificationTimeout="200" />
@@ -174,6 +174,7 @@ jobs:
           import android.accessibilityservice.AccessibilityService
           import android.graphics.Color
           import android.graphics.PixelFormat
+          import android.graphics.Rect
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
           import android.os.Handler
@@ -185,6 +186,7 @@ jobs:
           import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityNodeInfo
+          import android.view.accessibility.AccessibilityWindowInfo
           import android.widget.LinearLayout
           import android.widget.TextView
           import java.text.NumberFormat
@@ -200,10 +202,13 @@ jobs:
                   val name: String,
                   val target: Double,
                   val achvPct: Double,   // % achieved till yesterday
-                  val today: Double      // Net Order Value already billed today
+                  val today: Double,     // Net Order Value already billed today
+                  val cy: Int            // vertical centre of the card on screen
               )
 
               private data class Item(val name: String, val rp: Double, val qty: Double)
+
+              private enum class Mode { LIST, BILLING }
 
               private val handler = Handler(Looper.getMainLooper())
               private val refreshRunnable = Runnable { refresh() }
@@ -213,15 +218,20 @@ jobs:
               private var attached = false
 
               // ---- state ----
+              private var mode = Mode.LIST
               private var expanded = false
-              private var inBilling = false
+              private var yList = 0                            // where the box sits on the store list
+              private var yBill = 0                            // where the box sits on the billing screen
               private var salesPkg: String? = null             // the sales app (learned from the store list)
-              private var listCards: List<Card> = emptyList()  // stores seen on the list screen
+              private var listCards: List<Card> = emptyList()  // stores visible on the list screen
+              private var picked: String? = null               // store picked by tapping its name in the box
               private val known = mutableMapOf<String, Card>() // every store seen on the list
-              private var current: Card? = null                // the store you tapped = store being billed
+              private var current: Card? = null                // the store you opened = store being billed
               private var lastClickAt = 0L
               private var liveTotal: Double? = null            // a total printed by the app (fallback)
               private val items = mutableMapOf<String, Item>() // items of this bill: qty x RP
+              private var lastEdits = 0                        // quantity boxes seen on the last scan
+              private var lastRows = 0                         // item rows read on the last scan
               private var includeEarlier = false               // add what was already billed today?
               private var manualOn = false                     // keypad open?
               private var entry = ""                           // number being typed
@@ -264,6 +274,8 @@ jobs:
 
               override fun onServiceConnected() {
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  yList = dp(172)                                           // over the blue summary tiles
+                  yBill = resources.displayMetrics.heightPixels - dp(190)   // just above "Confirm Order"
                   panel = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setPadding(dp(12), dp(8), dp(12), dp(10))
@@ -282,8 +294,7 @@ jobs:
                   ).apply {
                       gravity = Gravity.TOP or Gravity.START
                       x = dp(8)
-                      // starts just above the green "Confirm Order" bar
-                      y = resources.displayMetrics.heightPixels - dp(190)
+                      y = yList
                   }
               }
 
@@ -307,6 +318,7 @@ jobs:
                           if (moved) {
                               params.x = startX + dx.toInt()
                               params.y = startY + dy.toInt()
+                              if (mode == Mode.LIST) yList = params.y else yBill = params.y
                               wm.updateViewLayout(panel, params)
                           }
                       }
@@ -332,6 +344,14 @@ jobs:
                   if (attached) panel.visibility = View.GONE
               }
 
+              private fun switchMode(m: Mode) {
+                  if (mode == m) return
+                  mode = m
+                  expanded = false
+                  params.y = if (m == Mode.LIST) yList else yBill
+                  if (attached) wm.updateViewLayout(panel, params)
+              }
+
               // keep the box fully on screen when it grows (details / keypad)
               private fun clampY() {
                   panel.measure(
@@ -341,6 +361,7 @@ jobs:
                   val maxY = resources.displayMetrics.heightPixels - panel.measuredHeight - dp(48)
                   if (params.y > maxY) {
                       params.y = max(dp(24), maxY)
+                      if (mode == Mode.LIST) yList = params.y else yBill = params.y
                       if (attached) wm.updateViewLayout(panel, params)
                   }
               }
@@ -351,11 +372,20 @@ jobs:
                   if (event == null) return
                   val pkg = event.packageName?.toString()
                   if (pkg == packageName) return // ignore our own box
-                  if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && pkg != null && pkg == salesPkg) {
-                      captureClickedStore(event.source)
+                  if (pkg != null && pkg == salesPkg) {
+                      when (event.eventType) {
+                          AccessibilityEvent.TYPE_VIEW_CLICKED -> cardFromNode(event.source)?.let {
+                              current = it
+                              lastClickAt = System.currentTimeMillis()
+                              resetBill()
+                          }
+                          AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> cardFromNode(event.source)?.let {
+                              picked = it.name
+                          }
+                      }
                   }
                   handler.removeCallbacks(refreshRunnable)
-                  handler.postDelayed(refreshRunnable, 350)
+                  handler.postDelayed(refreshRunnable, 300)
               }
 
               override fun onInterrupt() {}
@@ -371,12 +401,31 @@ jobs:
                   return pkg != null && ime.startsWith("$pkg/")
               }
 
-              private fun refresh() {
-                  val root = rootInActiveWindow ?: return
-                  val pkg = root.packageName?.toString()
-                  if (pkg == packageName || isKeyboard(pkg)) return
+              // The sales app's window, even when the keyboard (or something else) is the active window
+              private fun salesRoot(): AccessibilityNodeInfo? {
+                  val active = rootInActiveWindow
+                  val apkg = active?.packageName?.toString()
+                  val usable = apkg != null && apkg != packageName && !isKeyboard(apkg)
+                  val sp = salesPkg
+                  if (usable && (sp == null || apkg == sp)) return active
+                  if (sp == null) return null
+                  for (w in windows) {
+                      if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                      val r = w.root ?: continue
+                      if (r.packageName?.toString() == sp) return r
+                  }
+                  return null
+              }
 
-                  // 1) Store list screen: nothing is shown, we only remember the stores
+              private fun refresh() {
+                  val root = salesRoot()
+                  if (root == null) {
+                      hide()
+                      return
+                  }
+                  val pkg = root.packageName?.toString()
+
+                  // 1) Store list screen: show the shop in the middle (or the one you picked)
                   val found = mutableListOf<Card>()
                   findCards(root, found)
                   if (found.isNotEmpty()) {
@@ -385,28 +434,25 @@ jobs:
                       found.forEach { known[it.name] = it }
                       if (System.currentTimeMillis() - lastClickAt > 2500) current = null
                       resetBill()
-                      inBilling = false
-                      hide()
+                      switchMode(Mode.LIST)
+                      render()
+                      show()
                       return
                   }
 
-                  // 2) Billing screen of the store you tapped
+                  // 2) Billing screen of the store you opened
                   if (pkg != null && pkg == salesPkg) {
                       val text = subtreeText(root)
                       pickStore(text)
                       scanItems(root)
                       liveTotal = findLiveTotal(text)
                       if (current != null || items.isNotEmpty()) {
-                          if (!inBilling) {
-                              inBilling = true
-                              expanded = false
-                          }
+                          switchMode(Mode.BILLING)
                           render()
                           show()
                           return
                       }
                   }
-                  inBilling = false
                   hide()
               }
 
@@ -422,23 +468,29 @@ jobs:
                   return sb.toString()
               }
 
+              private fun centerY(n: AccessibilityNodeInfo): Int {
+                  val r = Rect()
+                  n.getBoundsInScreen(r)
+                  return r.centerY()
+              }
+
               // A store card = the biggest block of the screen that holds exactly one "Target :"
               private fun findCards(node: AccessibilityNodeInfo, out: MutableList<Card>) {
                   val text = subtreeText(node)
                   when (targetRx.findAll(text).count()) {
                       0 -> return
-                      1 -> parseCard(text)?.let { out.add(it) }
+                      1 -> parseCard(text, centerY(node))?.let { out.add(it) }
                       else -> for (i in 0 until node.childCount) node.getChild(i)?.let { findCards(it, out) }
                   }
               }
 
               private fun String.num(): Double? = replace(",", "").toDoubleOrNull()
 
-              private fun parseCard(text: String): Card? {
+              private fun parseCard(text: String, cy: Int): Card? {
                   val target = targetRx.find(text)?.groupValues?.get(1)?.num() ?: return null
                   val achv = achvRx.find(text)?.groupValues?.get(1)?.num() ?: return null
                   val net = netRx.find(text)?.groupValues?.get(1)?.num() ?: 0.0
-                  return Card(cardName(text), target, achv, net)
+                  return Card(cardName(text), target, achv, net, cy)
               }
 
               private fun cardName(text: String): String {
@@ -449,21 +501,36 @@ jobs:
                   return "Store"
               }
 
-              // The store you tapped on the list = the store being billed
-              private fun captureClickedStore(src: AccessibilityNodeInfo?) {
+              // the store card that a tapped / long-pressed view belongs to
+              private fun cardFromNode(src: AccessibilityNodeInfo?): Card? {
                   var best: String? = null
+                  var bestNode: AccessibilityNodeInfo? = null
                   var n = src
                   while (n != null) {
                       val text = subtreeText(n)
                       val c = targetRx.findAll(text).count()
                       if (c > 1) break
-                      if (c == 1) best = text
+                      if (c == 1) {
+                          best = text
+                          bestNode = n
+                      }
                       n = n.parent
                   }
-                  val card = best?.let { parseCard(it) } ?: return
-                  current = card
-                  lastClickAt = System.currentTimeMillis()
-                  resetBill()
+                  val t = best ?: return null
+                  return parseCard(t, bestNode?.let { centerY(it) } ?: 0)
+              }
+
+              // the shop shown on the list: the one you picked, otherwise the one nearest the middle of the screen
+              private fun focusCard(): Card? {
+                  val list = listCards
+                  if (list.isEmpty()) return null
+                  val p = picked
+                  if (p != null) {
+                      val hit = list.firstOrNull { it.name == p }
+                      if (hit != null) return hit
+                  }
+                  val mid = resources.displayMetrics.heightPixels / 2
+                  return list.minByOrNull { abs(it.cy - mid) }
               }
 
               // Fallback: store name printed on the billing screen, or the only store that was on the list
@@ -506,6 +573,8 @@ jobs:
               private fun scanItems(root: AccessibilityNodeInfo) {
                   val edits = mutableListOf<AccessibilityNodeInfo>()
                   collectEdits(root, edits)
+                  lastEdits = edits.size
+                  var rows = 0
                   for (e in edits) {
                       var n: AccessibilityNodeInfo? = e.parent
                       while (n != null) {
@@ -518,12 +587,14 @@ jobs:
                               else (e.text?.toString()?.trim()?.replace(",", "")?.toDoubleOrNull() ?: 0.0)
                               val name = itemName(text)
                               items[name] = Item(name, rp, qty)
+                              rows++
                               break
                           }
                           if (matches.size > 1) break
                           n = n.parent
                       }
                   }
+                  lastRows = rows
               }
 
               private fun itemsTotal() = items.values.sumOf { it.qty * it.rp }
@@ -552,18 +623,75 @@ jobs:
 
               private fun num(x: Double) = inr.format(x.roundToLong())
               private fun money(x: Double) = "₹" + inr2.format(x)
+              private fun shortName(s: String) = if (s.length > 9) s.take(8) + "…" else s
 
               // =====================  drawing  =====================
 
               private fun render() {
-                  val sig = "$expanded|$manualOn|$entry|$manualSum|$current|$liveTotal|$includeEarlier|$items"
+                  val sig = if (mode == Mode.LIST)
+                      "L|$expanded|$picked|${focusCard()?.copy(cy = 0)}|${listCards.map { it.name }}"
+                  else
+                      "B|$expanded|$manualOn|$entry|$manualSum|$current|$liveTotal|$includeEarlier|$items|$lastEdits|$lastRows"
                   if (sig == lastSig && panel.childCount > 0) return
                   lastSig = sig
                   panel.removeAllViews()
-                  renderBilling()
+                  if (mode == Mode.LIST) renderList() else renderBilling()
                   clampY()
               }
 
+              // ---- store list: the shop in the middle (or the one you picked) ----
+              private fun renderList() {
+                  val c = focusCard() ?: return
+                  panel.addView(tv(c.name, 13f, Color.WHITE, true))
+
+                  val nums = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, dp(6), 0, 0)
+                  }
+                  nums.addView(col("Billed today", money(c.today), Color.WHITE))
+                  if (c.target > 0) {
+                      val left = remaining(c, c.today)
+                      if (left > 0.005) nums.addView(col("Balance for 100%", money(left), YELLOW))
+                      else nums.addView(col("100% reached ✔", "+" + money(max(0.0, -left)), GREEN))
+                  }
+                  panel.addView(nums)
+
+                  if (expanded && c.target > 0) {
+                      val ach = c.target * c.achvPct / 100.0
+                      val pct = (ach + c.today) / c.target * 100
+                      panel.addView(
+                          tv(
+                              "Target ${num(c.target)} · till yesterday ${c.achvPct.roundToInt()}% (${num(ach)}) · today ${money(c.today)} → ${pct.roundToInt()}%",
+                              10.5f, LIGHT
+                          ).apply { setPadding(0, dp(6), 0, 0) }
+                      )
+                      panel.addView(tv("Shows the shop in the middle of the list. Tap a name below to pick another.", 10f, LIGHT))
+                  }
+
+                  if (listCards.size > 1) {
+                      val row = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          setPadding(0, dp(8), 0, 0)
+                      }
+                      for (card in listCards.take(4)) {
+                          row.addView(
+                              chip(shortName(card.name), card.name == c.name) {
+                                  picked = if (picked == card.name) null else card.name
+                                  render()
+                              }.apply {
+                                  maxLines = 1
+                                  setPadding(dp(4), dp(5), dp(4), dp(5))
+                                  layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                      setMargins(0, 0, dp(4), 0)
+                                  }
+                              }
+                          )
+                      }
+                      panel.addView(row)
+                  }
+              }
+
+              // ---- billing screen: what you have added so far ----
               private fun renderBilling() {
                   val c = current
                   val manualTotal = manualSum + (entry.toDoubleOrNull() ?: 0.0)
@@ -611,6 +739,9 @@ jobs:
                   if (c == null) {
                       panel.addView(tv("Store not detected. Open the store from the list first.", 10.5f, YELLOW))
                   }
+                  if (source == "") {
+                      panel.addView(tv("No quantities read yet. Tap this box for details.", 10.5f, YELLOW))
+                  }
                   if (!expanded) return
 
                   // details (tap the box to open / close)
@@ -627,10 +758,10 @@ jobs:
                   val notes = mutableListOf<String>()
                   if (source == "typed") notes.add("keypad total is used")
                   if (items.isNotEmpty()) notes.add("${items.values.count { it.qty > 0 }} items · ${num(itemsPcs())} pcs entered")
+                  else notes.add("quantity boxes seen: $lastEdits · rows read: $lastRows")
                   liveTotal?.let { notes.add("app shows ${money(it)}") }
                   if (earlier > 0) notes.add("includes earlier today ${money(earlier)}")
-                  if (notes.isNotEmpty()) panel.addView(tv(notes.joinToString(" · "), 10.5f, LIGHT))
-                  if (source == "") panel.addView(tv("Enter quantities in the app, or use ＋ keypad.", 10.5f, YELLOW))
+                  panel.addView(tv(notes.joinToString(" · "), 10.5f, LIGHT))
 
                   if (c != null && c.today > 0) {
                       panel.addView(
@@ -706,14 +837,14 @@ jobs:
                   setOnClickListener { press(k) }
               }
 
-              private fun chip(label: String, onTap: () -> Unit): TextView = TextView(this).apply {
+              private fun chip(label: String, strong: Boolean = false, onTap: () -> Unit): TextView = TextView(this).apply {
                   text = label
                   textSize = 11f
                   setTextColor(Color.WHITE)
                   gravity = Gravity.CENTER
                   setPadding(dp(10), dp(5), dp(10), dp(5))
                   background = GradientDrawable().apply {
-                      setColor(Color.parseColor("#33FFFFFF"))
+                      setColor(Color.parseColor(if (strong) "#80FFFFFF" else "#33FFFFFF"))
                       cornerRadius = dp(12).toFloat()
                   }
                   setOnClickListener { onTap() }
