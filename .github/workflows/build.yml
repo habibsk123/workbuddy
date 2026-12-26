@@ -53,12 +53,22 @@ jobs:
               namespace 'com.workbuddy.billing'
               compileSdk 34
 
+              signingConfigs {
+                  debug {
+                      storeFile file('../wb.p12')
+                      storePassword 'workbuddy'
+                      keyAlias 'wb'
+                      keyPassword 'workbuddy'
+                      storeType 'pkcs12'
+                  }
+              }
+
               defaultConfig {
                   applicationId 'com.workbuddy.billing'
                   minSdk 26
                   targetSdk 34
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '2.1'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -193,7 +203,7 @@ jobs:
                   val today: Double      // Net Order Value already billed today
               )
 
-              private enum class Mode { LIST, BILLING }
+              private data class Item(val name: String, val rp: Double, val qty: Double)
 
               private val handler = Handler(Looper.getMainLooper())
               private val refreshRunnable = Runnable { refresh() }
@@ -203,32 +213,42 @@ jobs:
               private var attached = false
 
               // ---- state ----
-              private var mode = Mode.LIST
-              private var expanded = true
-              private var salesPkg: String? = null            // the sales app (learned from the store list)
-              private var listCards: List<Card> = emptyList() // stores visible on the list screen
+              private var expanded = false
+              private var inBilling = false
+              private var salesPkg: String? = null             // the sales app (learned from the store list)
+              private var listCards: List<Card> = emptyList()  // stores seen on the list screen
               private val known = mutableMapOf<String, Card>() // every store seen on the list
-              private var current: Card? = null               // store being billed now
+              private var current: Card? = null                // the store you tapped = store being billed
               private var lastClickAt = 0L
-              private var liveTotal: Double? = null           // running total read from the billing screen
-              private var manualOn = false                    // keypad open?
-              private var entry = ""                          // number being typed
-              private var manualSum = 0.0                     // amounts added with the keypad
+              private var liveTotal: Double? = null            // a total printed by the app (fallback)
+              private val items = mutableMapOf<String, Item>() // items of this bill: qty x RP
+              private var includeEarlier = false               // add what was already billed today?
+              private var manualOn = false                     // keypad open?
+              private var entry = ""                           // number being typed
+              private var manualSum = 0.0                      // amounts added with the keypad
               private var lastSig = ""
 
               private val inr = NumberFormat.getInstance(Locale("en", "IN"))
+              private val inr2 = NumberFormat.getInstance(Locale("en", "IN")).apply {
+                  maximumFractionDigits = 2
+                  minimumFractionDigits = 0
+              }
               private val YELLOW = Color.parseColor("#FFD54F")
               private val GREEN = Color.parseColor("#7CFC9A")
               private val LIGHT = Color.parseColor("#BBD3F5")
 
-              // ---- labels as shown on the store card ----
+              // ---- store card labels ----
               private val targetRx = Regex("""Target\s*:\s*₹?\s*([\d,]+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
               private val achvRx = Regex("""%\s*Achv\s*:\s*([\d.]+)\s*%""", RegexOption.IGNORE_CASE)
               private val netRx = Regex("""Net\s*Order\s*Value\s*:\s*(?:₹|Rs\.?)?\s*([\d,]+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
               private val labelRx = Regex("""^(start time|end time|program|channel|net order value|%\s*achv|target|ulpo)\b.*""", RegexOption.IGNORE_CASE)
               private val numberRx = Regex("""[\d\s:\-/.,₹%]+""")
 
-              // ---- total labels looked for on the billing screen, best guess first ----
+              // ---- item row labels on the billing screen: "MRP : ₹1.00 | RP : ₹0.8" ----
+              private val rpRx = Regex("""\bRP\s*:\s*₹?\s*([\d,]+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+              private val rowSkipRx = Regex("""^(mrp|rp|upc|sih|suggested|total|qty)\b.*""", RegexOption.IGNORE_CASE)
+
+              // ---- a total printed by the app, only used when no item rows are found ----
               private fun totalRx(label: String) =
                   Regex(label + """\s*:?\s*(?:₹|Rs\.?|INR)?\s*([\d,]+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
 
@@ -254,7 +274,7 @@ jobs:
                       setOnTouchListener(dragListener)
                   }
                   params = WindowManager.LayoutParams(
-                      dp(280),
+                      dp(250),
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -262,7 +282,8 @@ jobs:
                   ).apply {
                       gravity = Gravity.TOP or Gravity.START
                       x = dp(8)
-                      y = dp(130)
+                      // starts just above the green "Confirm Order" bar
+                      y = resources.displayMetrics.heightPixels - dp(190)
                   }
               }
 
@@ -311,6 +332,19 @@ jobs:
                   if (attached) panel.visibility = View.GONE
               }
 
+              // keep the box fully on screen when it grows (details / keypad)
+              private fun clampY() {
+                  panel.measure(
+                      View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.EXACTLY),
+                      View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                  )
+                  val maxY = resources.displayMetrics.heightPixels - panel.measuredHeight - dp(48)
+                  if (params.y > maxY) {
+                      params.y = max(dp(24), maxY)
+                      if (attached) wm.updateViewLayout(panel, params)
+                  }
+              }
+
               // =====================  reading the screen  =====================
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -342,7 +376,7 @@ jobs:
                   val pkg = root.packageName?.toString()
                   if (pkg == packageName || isKeyboard(pkg)) return
 
-                  // 1) Store list screen: show every visible store
+                  // 1) Store list screen: nothing is shown, we only remember the stores
                   val found = mutableListOf<Card>()
                   findCards(root, found)
                   if (found.isNotEmpty()) {
@@ -350,25 +384,29 @@ jobs:
                       listCards = found
                       found.forEach { known[it.name] = it }
                       if (System.currentTimeMillis() - lastClickAt > 2500) current = null
-                      resetManual()
-                      mode = Mode.LIST
-                      render()
-                      show()
+                      resetBill()
+                      inBilling = false
+                      hide()
                       return
                   }
 
-                  // 2) Billing screen of the sales app: live total + balance
+                  // 2) Billing screen of the store you tapped
                   if (pkg != null && pkg == salesPkg) {
                       val text = subtreeText(root)
                       pickStore(text)
+                      scanItems(root)
                       liveTotal = findLiveTotal(text)
-                      if (current != null || liveTotal != null) {
-                          mode = Mode.BILLING
+                      if (current != null || items.isNotEmpty()) {
+                          if (!inBilling) {
+                              inBilling = true
+                              expanded = false
+                          }
                           render()
                           show()
                           return
                       }
                   }
+                  inBilling = false
                   hide()
               }
 
@@ -425,7 +463,7 @@ jobs:
                   val card = best?.let { parseCard(it) } ?: return
                   current = card
                   lastClickAt = System.currentTimeMillis()
-                  resetManual()
+                  resetBill()
               }
 
               // Fallback: store name printed on the billing screen, or the only store that was on the list
@@ -435,7 +473,61 @@ jobs:
                       .filter { it.name.length >= 4 && text.contains(it.name, ignoreCase = true) }
                       .maxByOrNull { it.name.length }
                   current = byName ?: listCards.singleOrNull()
+                  if (current != null) resetBill()
               }
+
+              // ---- item rows: quantity box + "RP : price" => qty x RP ----
+
+              private fun isEdit(n: AccessibilityNodeInfo) =
+                  n.isEditable || n.className?.toString()?.contains("EditText") == true
+
+              private fun collectEdits(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+                  if (n == null) return
+                  if (isEdit(n)) out.add(n)
+                  for (i in 0 until n.childCount) collectEdits(n.getChild(i), out)
+              }
+
+              private fun countEdits(n: AccessibilityNodeInfo?): Int {
+                  if (n == null) return 0
+                  var c = if (isEdit(n)) 1 else 0
+                  for (i in 0 until n.childCount) c += countEdits(n.getChild(i))
+                  return c
+              }
+
+              private fun itemName(text: String): String {
+                  for (line in text.lines()) {
+                      val s = line.trim()
+                      if (s.length > 3 && s.any { it.isLetter() } && !rowSkipRx.matches(s) && !numberRx.matches(s)) return s
+                  }
+                  return "item"
+              }
+
+              // Rows that scroll off the screen keep their last quantity, so the total keeps adding up.
+              private fun scanItems(root: AccessibilityNodeInfo) {
+                  val edits = mutableListOf<AccessibilityNodeInfo>()
+                  collectEdits(root, edits)
+                  for (e in edits) {
+                      var n: AccessibilityNodeInfo? = e.parent
+                      while (n != null) {
+                          val text = subtreeText(n)
+                          val matches = rpRx.findAll(text).toList()
+                          if (matches.size == 1) {
+                              if (countEdits(n) != 1) break
+                              val rp = matches[0].groupValues[1].num() ?: break
+                              val qty = if (e.isShowingHintText) 0.0
+                              else (e.text?.toString()?.trim()?.replace(",", "")?.toDoubleOrNull() ?: 0.0)
+                              val name = itemName(text)
+                              items[name] = Item(name, rp, qty)
+                              break
+                          }
+                          if (matches.size > 1) break
+                          n = n.parent
+                      }
+                  }
+              }
+
+              private fun itemsTotal() = items.values.sumOf { it.qty * it.rp }
+              private fun itemsPcs() = items.values.sumOf { it.qty }
 
               private fun findLiveTotal(text: String): Double? {
                   for (rx in totalPatterns) {
@@ -445,7 +537,10 @@ jobs:
                   return null
               }
 
-              private fun resetManual() {
+              private fun resetBill() {
+                  items.clear()
+                  liveTotal = null
+                  includeEarlier = false
                   manualSum = 0.0
                   entry = ""
               }
@@ -456,57 +551,36 @@ jobs:
               private fun remaining(c: Card, bill: Double) = c.target - c.target * c.achvPct / 100.0 - bill
 
               private fun num(x: Double) = inr.format(x.roundToLong())
-              private fun money(x: Double) = "₹" + num(x)
+              private fun money(x: Double) = "₹" + inr2.format(x)
 
               // =====================  drawing  =====================
 
               private fun render() {
-                  val sig = "$mode|$expanded|$manualOn|$entry|$manualSum|$current|$liveTotal|$listCards"
+                  val sig = "$expanded|$manualOn|$entry|$manualSum|$current|$liveTotal|$includeEarlier|$items"
                   if (sig == lastSig && panel.childCount > 0) return
                   lastSig = sig
                   panel.removeAllViews()
-                  if (mode == Mode.LIST) renderList() else renderBilling()
-              }
-
-              private fun renderList() {
-                  val list = listCards.filter { it.target > 0 }
-                  val total = list.sumOf { max(0.0, remaining(it, it.today)) }
-                  val label = if (list.size > 1) "Still to bill (${list.size} stores)" else "Still to bill"
-
-                  if (total > 0.5) {
-                      panel.addView(tv(label, 11f, LIGHT))
-                      panel.addView(tv(money(total), 22f, YELLOW, true))
-                  } else {
-                      panel.addView(tv("All targets reached ✔", 18f, GREEN, true))
-                  }
-                  panel.addView(tv(if (expanded) "tap to collapse · drag to move" else "tap to see each store", 10f, LIGHT))
-                  if (!expanded) return
-
-                  for (c in list) {
-                      val ach = c.target * c.achvPct / 100.0
-                      val left = remaining(c, c.today)
-                      val nowPct = (ach + c.today) / c.target * 100
-                      panel.addView(tv(c.name, 13f, Color.WHITE, true).apply { setPadding(0, dp(10), 0, 0) })
-                      panel.addView(
-                          if (left > 0.5) tv("Bill ${money(left)} more for 100%", 15f, YELLOW, true)
-                          else tv("✔ 100% done (extra ${money(-left)})", 15f, GREEN, true)
-                      )
-                      panel.addView(
-                          tv(
-                              "Target ${num(c.target)} · till yesterday ${c.achvPct.roundToInt()}% (${num(ach)}) · today ${num(c.today)} → ${nowPct.roundToInt()}%",
-                              10.5f, LIGHT
-                          )
-                      )
-                  }
+                  renderBilling()
+                  clampY()
               }
 
               private fun renderBilling() {
                   val c = current
                   val manualTotal = manualSum + (entry.toDoubleOrNull() ?: 0.0)
-                  val usingManual = manualTotal > 0
-                  val bill = if (usingManual) manualTotal else (liveTotal ?: 0.0)
+                  val itemsSum = itemsTotal()
 
-                  // header: store name + keypad button
+                  val bill: Double
+                  val source: String
+                  when {
+                      manualTotal > 0 -> { bill = manualTotal; source = "typed" }
+                      items.isNotEmpty() -> { bill = itemsSum; source = "items" }
+                      liveTotal != null -> { bill = liveTotal ?: 0.0; source = "screen" }
+                      else -> { bill = 0.0; source = "" }
+                  }
+                  val earlier = if (includeEarlier && c != null) c.today else 0.0
+                  val total = bill + earlier
+
+                  // row 1: store name + keypad button
                   val head = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
@@ -516,41 +590,61 @@ jobs:
                   })
                   head.addView(chip(if (manualOn) "✕ keypad" else "＋ keypad") {
                       manualOn = !manualOn
+                      if (manualOn) expanded = true
                       render()
                   })
                   panel.addView(head)
 
-                  val source = when {
-                      usingManual -> " (typed)"
-                      liveTotal != null -> " (from screen)"
-                      else -> ""
+                  // row 2: bill so far | balance
+                  val nums = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, dp(6), 0, 0)
                   }
-                  panel.addView(tv("Bill so far$source", 11f, LIGHT).apply { setPadding(0, dp(6), 0, 0) })
-                  panel.addView(tv(money(bill), 22f, Color.WHITE, true))
-
+                  nums.addView(col("Bill so far", money(bill), Color.WHITE))
                   if (c != null && c.target > 0) {
-                      val ach = c.target * c.achvPct / 100.0
-                      val left = remaining(c, bill)
-                      val pct = (ach + bill) / c.target * 100
-                      if (left > 0.5) {
-                          panel.addView(tv("Balance for 100%", 11f, LIGHT).apply { setPadding(0, dp(6), 0, 0) })
-                          panel.addView(tv(money(left), 22f, YELLOW, true))
-                      } else {
-                          panel.addView(tv("✔ 100% reached (extra ${money(-left)})", 16f, GREEN, true).apply { setPadding(0, dp(6), 0, 0) })
-                      }
-                      if (expanded) {
-                          panel.addView(
-                              tv("Target ${num(c.target)} · till yesterday ${c.achvPct.roundToInt()}% (${num(ach)}) · with this bill → ${pct.roundToInt()}%", 10.5f, LIGHT)
-                          )
-                      }
-                  } else {
+                      val left = remaining(c, total)
+                      if (left > 0.005) nums.addView(col("Balance for 100%", money(left), YELLOW))
+                      else nums.addView(col("100% reached ✔", "+" + money(max(0.0, -left)), GREEN))
+                  }
+                  panel.addView(nums)
+
+                  if (c == null) {
                       panel.addView(tv("Store not detected. Open the store from the list first.", 10.5f, YELLOW))
                   }
+                  if (!expanded) return
 
-                  if (liveTotal == null && !usingManual) {
-                      panel.addView(tv("Total not found on this screen. Tap ＋ keypad and type your amounts.", 10.5f, YELLOW))
+                  // details (tap the box to open / close)
+                  if (c != null && c.target > 0) {
+                      val ach = c.target * c.achvPct / 100.0
+                      val pct = (ach + total) / c.target * 100
+                      panel.addView(
+                          tv(
+                              "Target ${num(c.target)} · till yesterday ${c.achvPct.roundToInt()}% (${num(ach)}) · with this bill → ${pct.roundToInt()}%",
+                              10.5f, LIGHT
+                          ).apply { setPadding(0, dp(6), 0, 0) }
+                      )
                   }
-                  if (expanded && manualOn) addKeypad()
+                  val notes = mutableListOf<String>()
+                  if (source == "typed") notes.add("keypad total is used")
+                  if (items.isNotEmpty()) notes.add("${items.values.count { it.qty > 0 }} items · ${num(itemsPcs())} pcs entered")
+                  liveTotal?.let { notes.add("app shows ${money(it)}") }
+                  if (earlier > 0) notes.add("includes earlier today ${money(earlier)}")
+                  if (notes.isNotEmpty()) panel.addView(tv(notes.joinToString(" · "), 10.5f, LIGHT))
+                  if (source == "") panel.addView(tv("Enter quantities in the app, or use ＋ keypad.", 10.5f, YELLOW))
+
+                  if (c != null && c.today > 0) {
+                      panel.addView(
+                          chip(if (includeEarlier) "✔ earlier today ${money(c.today)} added" else "＋ add earlier today ${money(c.today)}") {
+                              includeEarlier = !includeEarlier
+                              render()
+                          }.apply {
+                              layoutParams = LinearLayout.LayoutParams(
+                                  LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                              ).apply { topMargin = dp(6) }
+                          }
+                      )
+                  }
+                  if (manualOn) addKeypad()
               }
 
               private fun addKeypad() {
@@ -571,7 +665,8 @@ jobs:
                       panel.addView(row)
                   }
                   panel.addView(chip("Reset") {
-                      resetManual()
+                      manualSum = 0.0
+                      entry = ""
                       render()
                   }.apply { setPadding(dp(10), dp(5), dp(10), dp(5)) })
               }
@@ -586,6 +681,13 @@ jobs:
                       else -> if (entry.length < 9) entry += k
                   }
                   render()
+              }
+
+              private fun col(label: String, value: String, color: Int): LinearLayout = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  addView(tv(label, 10f, LIGHT))
+                  addView(tv(value, 18f, color, true))
               }
 
               private fun key(k: String): TextView = TextView(this).apply {
@@ -627,6 +729,54 @@ jobs:
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
           }
           WB_EOF
+          base64 -d > WorkBuddy/wb.p12 <<'WB_B64'
+          MIIKLAIBAzCCCdYGCSqGSIb3DQEHAaCCCccEggnDMIIJvzCCBaYGCSqGSIb3DQEHAaCCBZcEggWT
+          MIIFjzCCBYsGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM
+          MCsEFIYwf2z58grKDV0ws/PlmtELmPYtAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQB
+          KgQQAl3UQBB+yufiJEFEeV1XlASCBNAak4DLp2pM6kJBw8xL3gsxnG6nIgTXHyyBhneCl4yTklfS
+          jYPJJVcejucTjKXsj1Xta4Ag7cmXbf/evglF6kkaSxok1QYzicCWI6VMnBvh9LYVEe00c8878YE9
+          6ODQpi4btv3Rawj6h3RUU6+jPd+ta94rYqFWJG971VwLTeIWYNLYaxIspF27BWrOUHiUIKHcvquY
+          vqQJ9cpnjgJ0CVKkrrRR37TMHmdOvAxqWsrQ2Vir+Ra7E0BaQvemstHoWpPsjCxP7iHZopMgg5Er
+          aTokrklmbvXro/yPd0TfnHHauCGKoQVZ5XACw89yrbHacKSxh7fiG7stN/4c+QtQR9XKDmtcYRIm
+          SFz72czlq1188vHoUhmTUJR6WhxAalz8T3MspimlVIP2CCkaq9ROgQapHIiguOTZlUs3ssttha7X
+          SqKotuuoMHsUdlpCakvrwh25eGLP+5QIcuCX/teu43fw2IpvL9TplES9FsXhKdRkhRDrUQmHSsMD
+          ILJk5FXdsIZTNo1IvsxjqABAEtRKc1Yvr4QUzSjYER6ZREaXWFkygJaok9AdhH5HKxqkyDrLXRGI
+          l+3SJi3sbQuI6bQfN+KcSFs+1EZj8s/HRo9zg5leCD7KCKCCQSCddn56Laio1ndabUgZteyeQbrQ
+          7VnsLloIogE5H2Po4WQNM9ePNqA4ItECOR4xLkDgs5LShr2tBTEkb9N7a4a/A70MkmusrTFOajnb
+          D+VF6iZYyxohiv7wvh9FxK4R4WUMwhuEJNtZl/CRLWcsi4aV6RBOo2BQC7nqdJcgCknEMMJ21Sea
+          5V6ozuFBZMop+dRl2iUYT14ASzwkYWAlmK0AEPO+pTwwf9uVR5NqrXAaHKOcZIwqMZSb0ZK8a++6
+          sH6lw+xya3QWGQ78wvs082ItoiGDDVrknUABEqeE13vl4b0WLefbP6a8IoTojAmyn8nrd6nUuIE1
+          RnuCtlTvb7lxaEKFyibE5jkyjgYTJMNQTt4SC/QqZvZ2LmXuNrbbr0HzFzA02z1oSCkxzkl4o2+1
+          SrUJgcobryrjXeh9qAKvhqXOqVdnhN9zkUXD54MbU/nO25HjMPd7geJoF4r60WhhFhbp182/8iDa
+          9o4S7V7S4mcW5hF5ggLl4oCbDu0/MNkfLLbcag/EJR5LB5UWH+8tlFbQF1GKusrcWsndi1af+eQz
+          CDBuim4G/bHCn9Yk3a3mvYxtEbXxvn2rR4BTY621ew99yqjLyDlY31ptgWfyXYJI2Ao+5JM0w554
+          EivRjQ7pnGG2xx+kRQzZTdq0w/oY1EBOXu2I8x0DNfuEI+dJnqcClvqDj+tv90+6WgtT045X7kp5
+          CmuD5cO8yJ2BSn7zWz8gj5sJZ3E8A4u6hltdieH2eGONjMzXA3AaF+wQ1ETVXfp2D7XtbSJ+j0f+
+          JKQVL6lCCK6aIePvHC83sCsgQ/NISbimJc2JgalySTWOwv4Kzt1ek5b0kfhs14lzI0l1/CMtbxWW
+          Td/L7pXgDxrJg+B5fHVr/6qhcLRndaT2FGWT8KK3ECwDIhjB/BcbWUxEAo4T+R4FYBk5g6spkqvU
+          igQUeNogmCAW6STa+ceiy7SR1Ex0L6wwqu3Es6iPp7QASkE2ESVsypJDHySwHSV7wG6/2s4OL6lN
+          yTE4MBMGCSqGSIb3DQEJFDEGHgQAdwBiMCEGCSqGSIb3DQEJFTEUBBJUaW1lIDE3OTgyNjY2NjAy
+          OTMwggQRBgkqhkiG9w0BBwagggQCMIID/gIBADCCA/cGCSqGSIb3DQEHATBmBgkqhkiG9w0BBQ0w
+          WTA4BgkqhkiG9w0BBQwwKwQU2LmPym3zTSj/FWalsBwCg2RKDI4CAicQAgEgMAwGCCqGSIb3DQIJ
+          BQAwHQYJYIZIAWUDBAEqBBDMaor/RNrZOlVlWwcAvO8ugIIDgAZ17vEfMQch3j9guxzDh3KX/RCI
+          vz+HQ0fH6qfegtJWZS7ZQOKBz7o3+rhiwv6M/nbiKmv0wfNw14CeZDnrNiF8GFyXFAoPjw3/DorA
+          ZUWYkDq8h3aW1bQH3YbRKKpYTRBwsrlJhpfVh8cJDUH9UYTbO+QczH2zbTmOpXfZeedk1FdgTVDQ
+          gEiULkJjk6WHaHazmnt13llhjEtipTkxIOL8tPgAiF+fvTCnxXMJhsLIDNU+8GuDzUjzQhuA+W8i
+          wqVMYbwSrOqxPU8WIe7eX9umgsBSDrIA8DC1UwXAnLe4Y9nXaupng4zw1Mstnd/qmsvbjI3eth3r
+          w5cqygYZ57VDozJOzTyrGiI7AZgQsMcEg7KsWgF8V3dZ7FwMqdS2QhKzLjtkursSuscgvvhE2XL6
+          z5jgVjZu7NKFDxi+leU43927jZvj+uSBReuSHfIo/75Psbr0h4BP8PUb3NdCc6b8+Ambx/SaXEij
+          mYatR+w2+OnnSJ+qZJXGndMktuz/SWyf9VImJx7+WwpZ6IU5spK/LIIRK0n9pT4iypsXrOgYW5De
+          ySE7mn0XrLta88UmT3kmPfn2klEzNn/FWQMetaVMfixkEje5xk9FFHFlaUEMKBpEfk7i/PG4KKCc
+          qojbZXanXS7XHeKM3Jq9PikrzstKckgTxknH4ZzHK3yNbshtPGxETxy0jjpS8BRbf85qbtRWboN9
+          jv3U1GgF7wfzgn+DfrXIsEiNkkViaDiHST4+nHCTiv0CTCdlM6EXmz3jbv+7cq463S3CMaOMicZO
+          t3ketPVNGyEJxJdJQuJurH5/0DX1HA5u+TPRjXxllu+2E/u/aAVkYbJK8sDCOOKaad30xSA+qicp
+          7nJuliIuc7FD8bSIszksj/CQ2HH4Mrrc5cgXFdIsd649umTE/82RlnICQp9aAWMs3XY/gFmqRV3t
+          dstFq4Rtevk8Krfyl7t97HKmgwCbpy3Ywvlf69p26pbqLnjnYEveyjwfDHzhjhrG90ucGuF6WyRp
+          uXX+RGuFa4PzeuAdkCnyzHbaS4XnxRw474FC6emkivxWGNyyvo2OgsrMOc29/FT9vov+cq84tEA6
+          hcwPLOBeDs5FHxg2sawtkvX7triiUdE4/kiOQt37QQ01BgciHRFBBca0CHlRCSha85qzRolQLY57
+          XGzlUAosIeS3qh2dbxes+4znYgEoME0wMTANBglghkgBZQMEAgEFAAQg7yMXP7dTBFS6V2pLmTop
+          VjQIZvMO+SXBWHVxpeO23asEFPoFlKz+p1phv9Hd5GRx4kuPmIukAgInEA==
+          WB_B64
 
       - name: Build APK
         working-directory: WorkBuddy
