@@ -1,0 +1,640 @@
+name: Build Work Buddy APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create Work Buddy project
+        run: |
+          set -e
+          mkdir -p WorkBuddy/app/src/main/java/com/workbuddy/billing WorkBuddy/app/src/main/res/xml WorkBuddy/app/src/main/res/values
+          cat > WorkBuddy/settings.gradle <<'WB_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "WorkBuddy"
+          include(":app")
+          WB_EOF
+          cat > WorkBuddy/build.gradle <<'WB_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          WB_EOF
+          cat > WorkBuddy/gradle.properties <<'WB_EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          WB_EOF
+          cat > WorkBuddy/app/build.gradle <<'WB_EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.workbuddy.billing'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.workbuddy.billing'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName '2.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          WB_EOF
+          cat > WorkBuddy/app/src/main/AndroidManifest.xml <<'WB_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BillingService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          WB_EOF
+          cat > WorkBuddy/app/src/main/res/xml/accessibility_config.xml <<'WB_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged|typeViewScrolled|typeViewClicked|typeViewTextChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/service_description"
+              android:notificationTimeout="200" />
+          WB_EOF
+          cat > WorkBuddy/app/src/main/res/values/strings.xml <<'WB_EOF'
+          <resources>
+              <string name="app_name">Work Buddy</string>
+              <string name="service_description">Reads the Transaction screen on your phone and shows how much more you must bill to reach 100% of each store target. Nothing leaves your phone.</string>
+          </resources>
+          WB_EOF
+          cat > WorkBuddy/app/src/main/java/com/workbuddy/billing/MainActivity.kt <<'WB_EOF'
+          package com.workbuddy.billing
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  box.addView(TextView(this).apply {
+                      text = "Work Buddy"
+                      textSize = 24f
+                  })
+                  box.addView(TextView(this).apply {
+                      text = "1. Tap the button below.\n" +
+                          "2. Open Downloaded apps / Installed apps > Work Buddy.\n" +
+                          "3. Turn it ON and allow.\n" +
+                          "4. Open your Transaction screen. The floating box appears.\n\n" +
+                          "It only reads the text on your screen, inside your phone. Nothing is sent anywhere."
+                      textSize = 16f
+                      setPadding(0, 32, 0, 32)
+                  })
+                  box.addView(Button(this).apply {
+                      text = "Open Accessibility settings"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  setContentView(box)
+              }
+          }
+          WB_EOF
+          cat > WorkBuddy/app/src/main/java/com/workbuddy/billing/BillingService.kt <<'WB_EOF'
+          package com.workbuddy.billing
+
+          import android.accessibilityservice.AccessibilityService
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.text.NumberFormat
+          import java.util.Locale
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.roundToInt
+          import kotlin.math.roundToLong
+
+          class BillingService : AccessibilityService() {
+
+              private data class Card(
+                  val name: String,
+                  val target: Double,
+                  val achvPct: Double,   // % achieved till yesterday
+                  val today: Double      // Net Order Value already billed today
+              )
+
+              private enum class Mode { LIST, BILLING }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val refreshRunnable = Runnable { refresh() }
+              private lateinit var wm: WindowManager
+              private lateinit var panel: LinearLayout
+              private lateinit var params: WindowManager.LayoutParams
+              private var attached = false
+
+              // ---- state ----
+              private var mode = Mode.LIST
+              private var expanded = true
+              private var salesPkg: String? = null            // the sales app (learned from the store list)
+              private var listCards: List<Card> = emptyList() // stores visible on the list screen
+              private val known = mutableMapOf<String, Card>() // every store seen on the list
+              private var current: Card? = null               // store being billed now
+              private var lastClickAt = 0L
+              private var liveTotal: Double? = null           // running total read from the billing screen
+              private var manualOn = false                    // keypad open?
+              private var entry = ""                          // number being typed
+              private var manualSum = 0.0                     // amounts added with the keypad
+              private var lastSig = ""
+
+              private val inr = NumberFormat.getInstance(Locale("en", "IN"))
+              private val YELLOW = Color.parseColor("#FFD54F")
+              private val GREEN = Color.parseColor("#7CFC9A")
+              private val LIGHT = Color.parseColor("#BBD3F5")
+
+              // ---- labels as shown on the store card ----
+              private val targetRx = Regex("""Target\s*:\s*₹?\s*([\d,]+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+              private val achvRx = Regex("""%\s*Achv\s*:\s*([\d.]+)\s*%""", RegexOption.IGNORE_CASE)
+              private val netRx = Regex("""Net\s*Order\s*Value\s*:\s*(?:₹|Rs\.?)?\s*([\d,]+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+              private val labelRx = Regex("""^(start time|end time|program|channel|net order value|%\s*achv|target|ulpo)\b.*""", RegexOption.IGNORE_CASE)
+              private val numberRx = Regex("""[\d\s:\-/.,₹%]+""")
+
+              // ---- total labels looked for on the billing screen, best guess first ----
+              private fun totalRx(label: String) =
+                  Regex(label + """\s*:?\s*(?:₹|Rs\.?|INR)?\s*([\d,]+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+
+              private val totalPatterns = listOf(
+                  totalRx("""Net\s*Order\s*Value"""),
+                  totalRx("""Net\s*(?:Amount|Value|Total)"""),
+                  totalRx("""Grand\s*Total"""),
+                  totalRx("""Order\s*(?:Total|Value|Amount)"""),
+                  totalRx("""(?<![A-Za-z])Total(?:\s*(?:Amount|Value|Bill|Price))?""")
+              )
+
+              // =====================  floating box  =====================
+
+              override fun onServiceConnected() {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(12), dp(8), dp(12), dp(10))
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#E6003A8C"))
+                          cornerRadius = dp(16).toFloat()
+                      }
+                      setOnTouchListener(dragListener)
+                  }
+                  params = WindowManager.LayoutParams(
+                      dp(280),
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = dp(8)
+                      y = dp(130)
+                  }
+              }
+
+              private var downX = 0f
+              private var downY = 0f
+              private var startX = 0
+              private var startY = 0
+              private var moved = false
+
+              private val dragListener = View.OnTouchListener { _, e ->
+                  when (e.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          downX = e.rawX; downY = e.rawY
+                          startX = params.x; startY = params.y
+                          moved = false
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          val dx = e.rawX - downX
+                          val dy = e.rawY - downY
+                          if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                          if (moved) {
+                              params.x = startX + dx.toInt()
+                              params.y = startY + dy.toInt()
+                              wm.updateViewLayout(panel, params)
+                          }
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          if (!moved) {
+                              expanded = !expanded
+                              render()
+                          }
+                      }
+                  }
+                  true
+              }
+
+              private fun show() {
+                  if (!attached) {
+                      wm.addView(panel, params)
+                      attached = true
+                  }
+                  panel.visibility = View.VISIBLE
+              }
+
+              private fun hide() {
+                  if (attached) panel.visibility = View.GONE
+              }
+
+              // =====================  reading the screen  =====================
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  if (event == null) return
+                  val pkg = event.packageName?.toString()
+                  if (pkg == packageName) return // ignore our own box
+                  if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && pkg != null && pkg == salesPkg) {
+                      captureClickedStore(event.source)
+                  }
+                  handler.removeCallbacks(refreshRunnable)
+                  handler.postDelayed(refreshRunnable, 350)
+              }
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  if (attached) wm.removeView(panel)
+                  super.onDestroy()
+              }
+
+              private fun isKeyboard(pkg: String?): Boolean {
+                  val ime = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: return false
+                  return pkg != null && ime.startsWith("$pkg/")
+              }
+
+              private fun refresh() {
+                  val root = rootInActiveWindow ?: return
+                  val pkg = root.packageName?.toString()
+                  if (pkg == packageName || isKeyboard(pkg)) return
+
+                  // 1) Store list screen: show every visible store
+                  val found = mutableListOf<Card>()
+                  findCards(root, found)
+                  if (found.isNotEmpty()) {
+                      salesPkg = pkg
+                      listCards = found
+                      found.forEach { known[it.name] = it }
+                      if (System.currentTimeMillis() - lastClickAt > 2500) current = null
+                      resetManual()
+                      mode = Mode.LIST
+                      render()
+                      show()
+                      return
+                  }
+
+                  // 2) Billing screen of the sales app: live total + balance
+                  if (pkg != null && pkg == salesPkg) {
+                      val text = subtreeText(root)
+                      pickStore(text)
+                      liveTotal = findLiveTotal(text)
+                      if (current != null || liveTotal != null) {
+                          mode = Mode.BILLING
+                          render()
+                          show()
+                          return
+                      }
+                  }
+                  hide()
+              }
+
+              private fun subtreeText(node: AccessibilityNodeInfo): String {
+                  val sb = StringBuilder()
+                  fun walk(n: AccessibilityNodeInfo?) {
+                      if (n == null) return
+                      val s = n.text ?: n.contentDescription
+                      if (s != null && s.isNotBlank()) sb.append(s.toString().trim()).append('\n')
+                      for (i in 0 until n.childCount) walk(n.getChild(i))
+                  }
+                  walk(node)
+                  return sb.toString()
+              }
+
+              // A store card = the biggest block of the screen that holds exactly one "Target :"
+              private fun findCards(node: AccessibilityNodeInfo, out: MutableList<Card>) {
+                  val text = subtreeText(node)
+                  when (targetRx.findAll(text).count()) {
+                      0 -> return
+                      1 -> parseCard(text)?.let { out.add(it) }
+                      else -> for (i in 0 until node.childCount) node.getChild(i)?.let { findCards(it, out) }
+                  }
+              }
+
+              private fun String.num(): Double? = replace(",", "").toDoubleOrNull()
+
+              private fun parseCard(text: String): Card? {
+                  val target = targetRx.find(text)?.groupValues?.get(1)?.num() ?: return null
+                  val achv = achvRx.find(text)?.groupValues?.get(1)?.num() ?: return null
+                  val net = netRx.find(text)?.groupValues?.get(1)?.num() ?: 0.0
+                  return Card(cardName(text), target, achv, net)
+              }
+
+              private fun cardName(text: String): String {
+                  for (line in text.lines()) {
+                      val s = line.trim()
+                      if (s.length > 2 && s.any { it.isLetter() } && !labelRx.matches(s) && !numberRx.matches(s)) return s
+                  }
+                  return "Store"
+              }
+
+              // The store you tapped on the list = the store being billed
+              private fun captureClickedStore(src: AccessibilityNodeInfo?) {
+                  var best: String? = null
+                  var n = src
+                  while (n != null) {
+                      val text = subtreeText(n)
+                      val c = targetRx.findAll(text).count()
+                      if (c > 1) break
+                      if (c == 1) best = text
+                      n = n.parent
+                  }
+                  val card = best?.let { parseCard(it) } ?: return
+                  current = card
+                  lastClickAt = System.currentTimeMillis()
+                  resetManual()
+              }
+
+              // Fallback: store name printed on the billing screen, or the only store that was on the list
+              private fun pickStore(text: String) {
+                  if (current != null) return
+                  val byName = known.values
+                      .filter { it.name.length >= 4 && text.contains(it.name, ignoreCase = true) }
+                      .maxByOrNull { it.name.length }
+                  current = byName ?: listCards.singleOrNull()
+              }
+
+              private fun findLiveTotal(text: String): Double? {
+                  for (rx in totalPatterns) {
+                      val v = rx.findAll(text).mapNotNull { it.groupValues[1].num() }.maxOrNull()
+                      if (v != null) return v
+                  }
+                  return null
+              }
+
+              private fun resetManual() {
+                  manualSum = 0.0
+                  entry = ""
+              }
+
+              // =====================  maths  =====================
+              // left to bill = target - (target x %Achv till yesterday) - the bill
+
+              private fun remaining(c: Card, bill: Double) = c.target - c.target * c.achvPct / 100.0 - bill
+
+              private fun num(x: Double) = inr.format(x.roundToLong())
+              private fun money(x: Double) = "₹" + num(x)
+
+              // =====================  drawing  =====================
+
+              private fun render() {
+                  val sig = "$mode|$expanded|$manualOn|$entry|$manualSum|$current|$liveTotal|$listCards"
+                  if (sig == lastSig && panel.childCount > 0) return
+                  lastSig = sig
+                  panel.removeAllViews()
+                  if (mode == Mode.LIST) renderList() else renderBilling()
+              }
+
+              private fun renderList() {
+                  val list = listCards.filter { it.target > 0 }
+                  val total = list.sumOf { max(0.0, remaining(it, it.today)) }
+                  val label = if (list.size > 1) "Still to bill (${list.size} stores)" else "Still to bill"
+
+                  if (total > 0.5) {
+                      panel.addView(tv(label, 11f, LIGHT))
+                      panel.addView(tv(money(total), 22f, YELLOW, true))
+                  } else {
+                      panel.addView(tv("All targets reached ✔", 18f, GREEN, true))
+                  }
+                  panel.addView(tv(if (expanded) "tap to collapse · drag to move" else "tap to see each store", 10f, LIGHT))
+                  if (!expanded) return
+
+                  for (c in list) {
+                      val ach = c.target * c.achvPct / 100.0
+                      val left = remaining(c, c.today)
+                      val nowPct = (ach + c.today) / c.target * 100
+                      panel.addView(tv(c.name, 13f, Color.WHITE, true).apply { setPadding(0, dp(10), 0, 0) })
+                      panel.addView(
+                          if (left > 0.5) tv("Bill ${money(left)} more for 100%", 15f, YELLOW, true)
+                          else tv("✔ 100% done (extra ${money(-left)})", 15f, GREEN, true)
+                      )
+                      panel.addView(
+                          tv(
+                              "Target ${num(c.target)} · till yesterday ${c.achvPct.roundToInt()}% (${num(ach)}) · today ${num(c.today)} → ${nowPct.roundToInt()}%",
+                              10.5f, LIGHT
+                          )
+                      )
+                  }
+              }
+
+              private fun renderBilling() {
+                  val c = current
+                  val manualTotal = manualSum + (entry.toDoubleOrNull() ?: 0.0)
+                  val usingManual = manualTotal > 0
+                  val bill = if (usingManual) manualTotal else (liveTotal ?: 0.0)
+
+                  // header: store name + keypad button
+                  val head = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  head.addView(tv(c?.name ?: "Billing", 13f, Color.WHITE, true).apply {
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  })
+                  head.addView(chip(if (manualOn) "✕ keypad" else "＋ keypad") {
+                      manualOn = !manualOn
+                      render()
+                  })
+                  panel.addView(head)
+
+                  val source = when {
+                      usingManual -> " (typed)"
+                      liveTotal != null -> " (from screen)"
+                      else -> ""
+                  }
+                  panel.addView(tv("Bill so far$source", 11f, LIGHT).apply { setPadding(0, dp(6), 0, 0) })
+                  panel.addView(tv(money(bill), 22f, Color.WHITE, true))
+
+                  if (c != null && c.target > 0) {
+                      val ach = c.target * c.achvPct / 100.0
+                      val left = remaining(c, bill)
+                      val pct = (ach + bill) / c.target * 100
+                      if (left > 0.5) {
+                          panel.addView(tv("Balance for 100%", 11f, LIGHT).apply { setPadding(0, dp(6), 0, 0) })
+                          panel.addView(tv(money(left), 22f, YELLOW, true))
+                      } else {
+                          panel.addView(tv("✔ 100% reached (extra ${money(-left)})", 16f, GREEN, true).apply { setPadding(0, dp(6), 0, 0) })
+                      }
+                      if (expanded) {
+                          panel.addView(
+                              tv("Target ${num(c.target)} · till yesterday ${c.achvPct.roundToInt()}% (${num(ach)}) · with this bill → ${pct.roundToInt()}%", 10.5f, LIGHT)
+                          )
+                      }
+                  } else {
+                      panel.addView(tv("Store not detected. Open the store from the list first.", 10.5f, YELLOW))
+                  }
+
+                  if (liveTotal == null && !usingManual) {
+                      panel.addView(tv("Total not found on this screen. Tap ＋ keypad and type your amounts.", 10.5f, YELLOW))
+                  }
+                  if (expanded && manualOn) addKeypad()
+              }
+
+              private fun addKeypad() {
+                  panel.addView(
+                      tv(if (entry.isEmpty()) "Type amount, then press +" else "Typing: $entry", 11f, LIGHT)
+                          .apply { setPadding(0, dp(8), 0, dp(2)) }
+                  )
+                  panel.addView(tv("Added so far: ${money(manualSum)}", 11f, LIGHT))
+                  val rows = listOf(
+                      listOf("7", "8", "9"),
+                      listOf("4", "5", "6"),
+                      listOf("1", "2", "3"),
+                      listOf("⌫", "0", "+")
+                  )
+                  for (r in rows) {
+                      val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      for (k in r) row.addView(key(k))
+                      panel.addView(row)
+                  }
+                  panel.addView(chip("Reset") {
+                      resetManual()
+                      render()
+                  }.apply { setPadding(dp(10), dp(5), dp(10), dp(5)) })
+              }
+
+              private fun press(k: String) {
+                  when (k) {
+                      "⌫" -> entry = entry.dropLast(1)
+                      "+" -> {
+                          entry.toDoubleOrNull()?.let { manualSum += it }
+                          entry = ""
+                      }
+                      else -> if (entry.length < 9) entry += k
+                  }
+                  render()
+              }
+
+              private fun key(k: String): TextView = TextView(this).apply {
+                  text = k
+                  textSize = 18f
+                  setTextColor(Color.WHITE)
+                  gravity = Gravity.CENTER
+                  setPadding(0, dp(8), 0, dp(8))
+                  background = GradientDrawable().apply {
+                      setColor(Color.parseColor("#33FFFFFF"))
+                      cornerRadius = dp(10).toFloat()
+                  }
+                  layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                      setMargins(dp(3), dp(3), dp(3), dp(3))
+                  }
+                  setOnClickListener { press(k) }
+              }
+
+              private fun chip(label: String, onTap: () -> Unit): TextView = TextView(this).apply {
+                  text = label
+                  textSize = 11f
+                  setTextColor(Color.WHITE)
+                  gravity = Gravity.CENTER
+                  setPadding(dp(10), dp(5), dp(10), dp(5))
+                  background = GradientDrawable().apply {
+                      setColor(Color.parseColor("#33FFFFFF"))
+                      cornerRadius = dp(12).toFloat()
+                  }
+                  setOnClickListener { onTap() }
+              }
+
+              private fun tv(text: String, sp: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+                  this.text = text
+                  textSize = sp
+                  setTextColor(color)
+                  if (bold) typeface = Typeface.DEFAULT_BOLD
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+          }
+          WB_EOF
+
+      - name: Build APK
+        working-directory: WorkBuddy
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+          gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WorkBuddy-apk
+          path: WorkBuddy/app/build/outputs/apk/debug/app-debug.apk
